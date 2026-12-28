@@ -1,0 +1,77 @@
+//! Structured error types and `db.DbError` conversion for `duckdb`.
+
+import db
+
+/// Error categories returned by `duckdb` loading, validation, and C API operations.
+pub enum DuckDbErrorKind {
+	LibraryNotFound
+	SymbolNotFound
+	InvalidConfig
+	InvalidPath
+	Sql
+	Bind
+	TypeMismatch
+	Closed
+	TxState
+	LimitExceeded
+	OutOfRange
+}
+
+def DuckDbErrorKind: Eq {
+	pub fun Eq(self, other: DuckDbErrorKind) -> Bool {
+		self.ToString() == other.ToString()
+	}
+}
+
+def DuckDbErrorKind: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.LibraryNotFound => "LibraryNotFound"
+			.SymbolNotFound => "SymbolNotFound"
+			.InvalidConfig => "InvalidConfig"
+			.InvalidPath => "InvalidPath"
+			.Sql => "Sql"
+			.Bind => "Bind"
+			.TypeMismatch => "TypeMismatch"
+			.Closed => "Closed"
+			.TxState => "TxState"
+			.LimitExceeded => "LimitExceeded"
+			.OutOfRange => "OutOfRange"
+		}
+	}
+}
+
+/// Structured error value returned by `duckdb`.
+pub struct DuckDbError {
+	pub kind: DuckDbErrorKind
+	pub message: String
+}
+
+def DuckDbError {
+	pub fun New(kind: DuckDbErrorKind, message: String) -> DuckDbError {
+		DuckDbError{ kind: kind; message: message }
+	}
+
+	/// Converts this `DuckDbError` into a driver-agnostic `db.DbError`.
+	pub fun ToDbError(self) -> db.DbError {
+		match self.kind {
+			.LibraryNotFound => db.DbError.Connect(self.message)
+			.SymbolNotFound => db.DbError.Connect(self.message)
+			.InvalidConfig => db.DbError.InvalidConfig(self.message)
+			.InvalidPath => db.DbError.InvalidConfig(self.message)
+			.Sql => db.DbError.Query(self.message)
+			.Bind => db.DbError.Query(self.message)
+			.TypeMismatch => db.DbError.TypeMismatch(self.message)
+			.Closed => db.DbError.ConnClosed(self.message)
+			.TxState => db.DbError.TxClosed(self.message)
+			.LimitExceeded => db.DbError.LimitExceeded(self.message)
+			.OutOfRange => db.DbError.Query(self.message)
+		}
+	}
+}
+
+def DuckDbError: ToString {
+	pub fun ToString(self) -> String {
+		"duckdb[" + self.kind.ToString() + "]: " + self.message
+	}
+}

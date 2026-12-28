@@ -1,0 +1,224 @@
+//! DuckDB value types, C API constants, resource budgets, and offline input validators.
+
+import core.math
+import db
+
+// DuckDB C API status codes.
+pub const DUCKDB_SUCCESS: I32 = 0i32
+pub const DUCKDB_ERROR: I32 = 1i32
+
+// DuckDB C API column type identifiers (`duckdb_type`).
+pub const DUCKDB_TYPE_INVALID: I32 = 0i32
+pub const DUCKDB_TYPE_BOOLEAN: I32 = 1i32
+pub const DUCKDB_TYPE_TINYINT: I32 = 2i32
+pub const DUCKDB_TYPE_SMALLINT: I32 = 3i32
+pub const DUCKDB_TYPE_INTEGER: I32 = 4i32
+pub const DUCKDB_TYPE_BIGINT: I32 = 5i32
+pub const DUCKDB_TYPE_UTINYINT: I32 = 6i32
+pub const DUCKDB_TYPE_USMALLINT: I32 = 7i32
+pub const DUCKDB_TYPE_UINTEGER: I32 = 8i32
+pub const DUCKDB_TYPE_UBIGINT: I32 = 9i32
+pub const DUCKDB_TYPE_FLOAT: I32 = 10i32
+pub const DUCKDB_TYPE_DOUBLE: I32 = 11i32
+pub const DUCKDB_TYPE_TIMESTAMP: I32 = 12i32
+pub const DUCKDB_TYPE_DATE: I32 = 13i32
+pub const DUCKDB_TYPE_TIME: I32 = 14i32
+pub const DUCKDB_TYPE_INTERVAL: I32 = 15i32
+pub const DUCKDB_TYPE_HUGEINT: I32 = 16i32
+pub const DUCKDB_TYPE_VARCHAR: I32 = 17i32
+pub const DUCKDB_TYPE_BLOB: I32 = 18i32
+pub const DUCKDB_TYPE_DECIMAL: I32 = 19i32
+pub const DUCKDB_TYPE_SQLNULL: I32 = 26i32
+
+/// Returns the canonical DuckDB type name for a `duckdb_type` enum code.
+@NoGC
+pub fun DuckDbTypeName(code: I32) -> String {
+	match code {
+		1i32 => "BOOLEAN"
+		2i32 => "TINYINT"
+		3i32 => "SMALLINT"
+		4i32 => "INTEGER"
+		5i32 => "BIGINT"
+		6i32 => "UTINYINT"
+		7i32 => "USMALLINT"
+		8i32 => "UINTEGER"
+		9i32 => "UBIGINT"
+		10i32 => "FLOAT"
+		11i32 => "DOUBLE"
+		12i32 => "TIMESTAMP"
+		13i32 => "DATE"
+		14i32 => "TIME"
+		15i32 => "INTERVAL"
+		16i32 => "HUGEINT"
+		17i32 => "VARCHAR"
+		18i32 => "BLOB"
+		19i32 => "DECIMAL"
+		26i32 => "SQLNULL"
+		_ => "INVALID"
+	}
+}
+
+/// Resource budgets enforced before passing SQL or materializing query results.
+pub struct DuckDbLimits {
+	pub maxSqlBytes: I64 = 1048576
+	pub maxParams: I64 = 1024
+	pub maxRows: I64 = 100000
+	pub maxColumns: I64 = 1024
+	pub maxCellBytes: I64 = 16777216
+}
+
+def DuckDbLimits {
+	pub fun Default() -> DuckDbLimits {
+		DuckDbLimits{}
+	}
+
+	pub fun Validate(self) -> Unit ! DuckDbError {
+		if self.maxSqlBytes <= 0 || self.maxParams <= 0 || self.maxRows <= 0 ||
+				self.maxColumns <= 0 || self.maxCellBytes <= 0 {
+			return .Err(DuckDbError.New(.InvalidConfig, "all DuckDbLimits fields must be > 0"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Typed DuckDB parameter / cell value.
+pub enum DuckDbValue {
+	Null
+	Bool(Bool)
+	Int(I64)
+	Float(F64)
+	Text(String)
+	Bytes(List[U8])
+}
+
+def DuckDbValue {
+	pub fun TypeName(self) -> String {
+		match self {
+			.Null => "null"
+			.Bool(_) => "bool"
+			.Int(_) => "int"
+			.Float(_) => "float"
+			.Text(_) => "text"
+			.Bytes(_) => "bytes"
+		}
+	}
+
+	/// Converts this `DuckDbValue` to a unified `db.DbValue`.
+	pub fun ToDbValue(self) -> db.DbValue {
+		match self {
+			.Null => db.DbValue.Null
+			.Bool(b) => db.DbValue.Bool(b)
+			.Int(v) => db.DbValue.Int(v)
+			.Float(f) => db.DbValue.Float(f)
+			.Text(s) => db.DbValue.Text(s)
+			.Bytes(bs) => db.DbValue.Bytes(bs)
+		}
+	}
+
+	/// Converts a unified `db.DbValue` to a `DuckDbValue`.
+	pub fun FromDbValue(v: db.DbValue) -> DuckDbValue {
+		match v {
+			.Null => DuckDbValue.Null
+			.Bool(b) => DuckDbValue.Bool(b)
+			.Int(n) => DuckDbValue.Int(n)
+			.Float(f) => DuckDbValue.Float(f)
+			.Text(s) => DuckDbValue.Text(s)
+			.Bytes(bs) => DuckDbValue.Bytes(bs)
+		}
+	}
+}
+
+/// Column metadata returned by a DuckDB query.
+pub struct DuckDbColumn {
+	pub name: String
+	pub typeCode: I32
+}
+
+/// Materialized row returned by a DuckDB query.
+pub struct DuckDbRow {
+	pub values: List[DuckDbValue]
+}
+
+/// Materialized query result returned by `Connection.Query` / `PreparedStatement.Execute`.
+pub struct DuckDbResult {
+	pub columns: List[DuckDbColumn]
+	pub rows: List[DuckDbRow]
+	pub rowsChanged: I64
+}
+
+/// Validates a DuckDB database path (`":memory:"` or non-empty path free of NUL/control bytes).
+pub fun ValidateDbPath(path: String) -> Unit ! DuckDbError {
+	if path == ":memory:" {
+		return .Ok(.())
+	}
+	let n = path.Len()
+	if n == 0 {
+		return .Err(DuckDbError.New(.InvalidPath, "database path must not be empty (use ':memory:' for in-memory)"))
+	}
+	var i: I64 = 0
+	for i < n {
+		let b = path.ByteAt(i)
+		if b == 0u8 || b < 0x20u8 || b == 0x7Fu8 {
+			return .Err(DuckDbError.New(.InvalidPath, "database path contains NUL or control character"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Validates a SQL string against emptiness, embedded NUL, and `limits.maxSqlBytes`.
+pub fun ValidateSql(sql: String, limits: DuckDbLimits) -> Unit ! DuckDbError {
+	try limits.Validate()
+	let n = sql.Len()
+	if n == 0 {
+		return .Err(DuckDbError.New(.Sql, "SQL statement must not be empty"))
+	}
+	if n > limits.maxSqlBytes {
+		return .Err(DuckDbError.New(.LimitExceeded, "SQL statement exceeds maxSqlBytes"))
+	}
+	var i: I64 = 0
+	for i < n {
+		if sql.ByteAt(i) == 0u8 {
+			return .Err(DuckDbError.New(.Sql, "SQL statement must not contain NUL byte"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Validates a 1-based prepared statement bind parameter index.
+pub fun ValidateBindIndex(index: I64, paramCount: I64) -> Unit ! DuckDbError {
+	if index < 1 || index > paramCount {
+		return .Err(DuckDbError.New(.OutOfRange, "bind parameter index out of range"))
+	}
+	.Ok(.())
+}
+
+/// Validates a SQL identifier (table/schema name for Appender): `^[A-Za-z_][A-Za-z0-9_]{0,127}$`.
+pub fun ValidateIdentifier(name: String) -> Unit ! DuckDbError {
+	let n = name.Len()
+	if n == 0 || n > 128 {
+		return .Err(DuckDbError.New(.InvalidConfig, "identifier length must be 1..128"))
+	}
+	let first = name.ByteAt(0)
+	let startOk = (first >= b'a' && first <= b'z') || (first >= b'A' && first <= b'Z') || first == b'_'
+	if !startOk {
+		return .Err(DuckDbError.New(.InvalidConfig, "identifier must start with ASCII letter or '_'"))
+	}
+	var i: I64 = 1
+	for i < n {
+		let b = name.ByteAt(i)
+		let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'_'
+		if !ok {
+			return .Err(DuckDbError.New(.InvalidConfig, "identifier contains invalid character"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Checks that a bound float is finite (optional guard for strict analytics schemas).
+@NoGC
+pub fun IsFiniteFloat(v: F64) -> Bool {
+	math.IsFinite(v)
+}

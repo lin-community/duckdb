@@ -1,0 +1,76 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Bench
+fun BenchCandidateLibraryPaths(b: ^testing.Bench) {
+	b.Iter { =>
+		let paths = CandidateLibraryPaths("")
+		b.Keep(paths.Len())
+	}
+}
+
+@Bench
+fun BenchCandidateLibraryPathsOverride(b: ^testing.Bench) {
+	let overrides = ["/opt/homebrew/lib/libduckdb.dylib", "/usr/lib/libduckdb.so", "duckdb.dll", ""]
+	let state: List[I64] = [0]
+	b.Iter { =>
+		let p = overrides[state[0] & 3]
+		state[0] = state[0] + 1
+		let paths = CandidateLibraryPaths(p)
+		b.Keep(paths.Len())
+	}
+}
+
+@Bench
+fun BenchValidateSqlAndIdentifier(b: ^testing.Bench) {
+	let limits = DuckDbLimits.Default()
+	let sqls = [
+		"SELECT id, amount FROM orders WHERE status = ? ORDER BY id DESC LIMIT 100",
+		"INSERT INTO events (ts, name, payload) VALUES (?, ?, ?)",
+		"SELECT COUNT(*), SUM(price) FROM line_items GROUP BY sku",
+		"CREATE TABLE IF NOT EXISTS metrics (k VARCHAR, v DOUBLE)",
+	]
+	let ids = ["orders", "events_2026", "line_items", "metrics"]
+	let state: List[I64] = [0]
+	b.Iter { =>
+		let i = state[0] & 3
+		state[0] = state[0] + 1
+		var ok: I64 = 0
+		if let .Ok(_) = ValidateSql(sqls[i], limits) {
+			ok += 1
+		}
+		if let .Ok(_) = ValidateIdentifier(ids[i]) {
+			ok += 1
+		}
+		b.Keep(ok)
+	}
+}
+
+@Bench
+fun BenchValueRoundTripDb(b: ^testing.Bench) {
+	let vals = [
+		DuckDbValue.Null, DuckDbValue.Bool(true), DuckDbValue.Int(123456789),
+		DuckDbValue.Float(3.1415926),
+	]
+	let state: List[I64] = [0]
+	b.Iter { =>
+		let v = vals[state[0] & 3]
+		state[0] = state[0] + 1
+		let round = DuckDbValue.FromDbValue(v.ToDbValue())
+		b.Keep(round.TypeName().Len())
+	}
+}
+
+@Bench
+fun BenchDuckDbTypeName(b: ^testing.Bench) {
+	let codes: List[I32] = [
+		DUCKDB_TYPE_BOOLEAN, DUCKDB_TYPE_BIGINT, DUCKDB_TYPE_DOUBLE, DUCKDB_TYPE_VARCHAR,
+	]
+	let state: List[I64] = [0]
+	b.Iter { =>
+		let c = codes[state[0] & 3]
+		state[0] = state[0] + 1
+		b.Keep(DuckDbTypeName(c).Len())
+	}
+}

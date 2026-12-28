@@ -1,0 +1,292 @@
+//! Cross-platform `dynload >=0.1.5` dynamic loader and DuckDB C API function table.
+
+import core.ffi
+import dynload
+import std.ffi as sffi
+
+fun AppendUnique(list: List[String], item: String) {
+	if item == "" {
+		return
+	}
+	var i: I64 = 0
+	for i < list.Len() {
+		if list[i] == item {
+			return
+		}
+		i += 1
+	}
+	list.Push(item)
+}
+
+/// Returns default platform shared library names/paths for DuckDB.
+pub fun DefaultDuckDbLibraryNames(osName: String) -> List[String] {
+	let list: List[String] = []
+	if osName == "windows" {
+		AppendUnique(list, "duckdb.dll")
+		AppendUnique(list, "libduckdb.dll")
+	} else if osName == "macos" || osName == "darwin" {
+		AppendUnique(list, "libduckdb.dylib")
+		AppendUnique(list, "/opt/homebrew/lib/libduckdb.dylib")
+		AppendUnique(list, "/usr/local/lib/libduckdb.dylib")
+	} else {
+		AppendUnique(list, "libduckdb.so")
+		AppendUnique(list, "/usr/lib/x86_64-linux-gnu/libduckdb.so")
+		AppendUnique(list, "/usr/lib/aarch64-linux-gnu/libduckdb.so")
+		AppendUnique(list, "/usr/lib64/libduckdb.so")
+		AppendUnique(list, "/usr/lib/libduckdb.so")
+	}
+	list
+}
+
+/// Returns ordered candidate shared library paths for a given OS name:
+/// 1. `overridePath` (if non-empty)
+/// 2. `envPath` (typically `LIN_DUCKDB_LIB`, if non-empty)
+/// 3. Platform default library names/paths
+pub fun ResolveLibraryCandidates(overridePath: String, envPath: String, osName: String) -> List[String] {
+	let list: List[String] = []
+	AppendUnique(list, overridePath)
+	AppendUnique(list, envPath)
+	for name in DefaultDuckDbLibraryNames(osName) {
+		AppendUnique(list, name)
+	}
+	list
+}
+
+/// Returns candidate shared library paths for the current host, honoring `LIN_DUCKDB_LIB`.
+/// When `overridePath` is non-empty, only that explicit path is returned (no fallback).
+pub fun CandidateLibraryPaths(overridePath: String) -> List[String] {
+	dynload.ResolveCandidates(overridePath, "LIN_DUCKDB_LIB", DefaultDuckDbLibraryNames(dynload.HostOsName()))
+}
+
+fun MapDynError(err: dynload.DynError) -> DuckDbError {
+	match err.kind {
+		.SymbolNotFound => DuckDbError.New(.SymbolNotFound, err.message)
+		.InvalidSymbol => DuckDbError.New(.SymbolNotFound, err.message)
+		.InvalidPath => DuckDbError.New(.InvalidPath, err.message)
+		.Closed => DuckDbError.New(.Closed, err.message)
+		.OpenFailed => DuckDbError.New(
+			.LibraryNotFound,
+			"unable to load DuckDB shared library: " + err.message + "; set LIN_DUCKDB_LIB or install libduckdb",
+		)
+		.NoCandidates => DuckDbError.New(
+			.LibraryNotFound,
+			"unable to load DuckDB shared library: " + err.message + "; set LIN_DUCKDB_LIB or install libduckdb",
+		)
+	}
+}
+
+// --- DuckDB C API vtable ---
+// Opaque handles (`duckdb_database`, `duckdb_connection`, `duckdb_prepared_statement`, `duckdb_appender`)
+// are passed as `*ffi.CVoid` pointers. `duckdb_result` is caller-allocated (48 bytes covers all modern ABIs
+// with 6x pointer/U64 fields; see SAFETY comment in client.lin).
+struct DuckDbApi {
+	path: String
+	libraryVersion: ffi.CFunc[() -> ?*U8]
+	open: ffi.CFunc[(?*U8, *?*ffi.CVoid) -> I32]
+	close: ffi.CFunc[(*?*ffi.CVoid) -> Unit]
+	connect: ffi.CFunc[(*ffi.CVoid, *?*ffi.CVoid) -> I32]
+	disconnect: ffi.CFunc[(*?*ffi.CVoid) -> Unit]
+	query: ffi.CFunc[(*ffi.CVoid, *U8, *ffi.CVoid) -> I32]
+	resultError: ffi.CFunc[(*ffi.CVoid) -> ?*U8]
+	destroyResult: ffi.CFunc[(*ffi.CVoid) -> Unit]
+	rowCount: ffi.CFunc[(*ffi.CVoid) -> I64]
+	columnCount: ffi.CFunc[(*ffi.CVoid) -> I64]
+	columnName: ffi.CFunc[(*ffi.CVoid, I64) -> ?*U8]
+	columnType: ffi.CFunc[(*ffi.CVoid, I64) -> I32]
+	valueIsNull: ffi.CFunc[(*ffi.CVoid, I64, I64) -> Bool]
+	valueBoolean: ffi.CFunc[(*ffi.CVoid, I64, I64) -> Bool]
+	valueInt64: ffi.CFunc[(*ffi.CVoid, I64, I64) -> I64]
+	valueDouble: ffi.CFunc[(*ffi.CVoid, I64, I64) -> F64]
+	valueVarchar: ffi.CFunc[(*ffi.CVoid, I64, I64) -> ?*U8]
+	free: ffi.CFunc[(*ffi.CVoid) -> Unit]
+	rowsChanged: ffi.CFunc[(*ffi.CVoid) -> I64]
+	prepare: ffi.CFunc[(*ffi.CVoid, *U8, *?*ffi.CVoid) -> I32]
+	destroyPrepare: ffi.CFunc[(*?*ffi.CVoid) -> Unit]
+	prepareError: ffi.CFunc[(*ffi.CVoid) -> ?*U8]
+	nparams: ffi.CFunc[(*ffi.CVoid) -> I64]
+	bindNull: ffi.CFunc[(*ffi.CVoid, I64) -> I32]
+	bindBoolean: ffi.CFunc[(*ffi.CVoid, I64, Bool) -> I32]
+	bindInt64: ffi.CFunc[(*ffi.CVoid, I64, I64) -> I32]
+	bindDouble: ffi.CFunc[(*ffi.CVoid, I64, F64) -> I32]
+	bindVarchar: ffi.CFunc[(*ffi.CVoid, I64, *U8) -> I32]
+	bindBlob: ffi.CFunc[(*ffi.CVoid, I64, ?*ffi.CVoid, I64) -> I32]
+	executePrepared: ffi.CFunc[(*ffi.CVoid, *ffi.CVoid) -> I32]
+	appenderCreate: ffi.CFunc[(*ffi.CVoid, ?*U8, *U8, *?*ffi.CVoid) -> I32]
+	appenderDestroy: ffi.CFunc[(*?*ffi.CVoid) -> I32]
+	appenderBeginRow: ffi.CFunc[(*ffi.CVoid) -> I32]
+	appenderEndRow: ffi.CFunc[(*ffi.CVoid) -> I32]
+	appenderAppendNull: ffi.CFunc[(*ffi.CVoid) -> I32]
+	appenderAppendBool: ffi.CFunc[(*ffi.CVoid, Bool) -> I32]
+	appenderAppendInt64: ffi.CFunc[(*ffi.CVoid, I64) -> I32]
+	appenderAppendDouble: ffi.CFunc[(*ffi.CVoid, F64) -> I32]
+	appenderAppendVarchar: ffi.CFunc[(*ffi.CVoid, *U8) -> I32]
+	appenderFlush: ffi.CFunc[(*ffi.CVoid) -> I32]
+	appenderClose: ffi.CFunc[(*ffi.CVoid) -> I32]
+}
+
+fun RequireSym(handle: dynload.DynHandle, name: String) -> *ffi.CVoid ! dynload.DynError {
+	let sym = try dynload.Sym(handle, name)
+	.Ok(sym.Raw())
+}
+
+fun LoadApiFromHandle(handle: dynload.DynHandle, path: String) -> ^DuckDbApi ! dynload.DynError {
+	let pVersion = try RequireSym(handle, "duckdb_library_version")
+	let pOpen = try RequireSym(handle, "duckdb_open")
+	let pClose = try RequireSym(handle, "duckdb_close")
+	let pConnect = try RequireSym(handle, "duckdb_connect")
+	let pDisconnect = try RequireSym(handle, "duckdb_disconnect")
+	let pQuery = try RequireSym(handle, "duckdb_query")
+	let pResultError = try RequireSym(handle, "duckdb_result_error")
+	let pDestroyResult = try RequireSym(handle, "duckdb_destroy_result")
+	let pRowCount = try RequireSym(handle, "duckdb_row_count")
+	let pColumnCount = try RequireSym(handle, "duckdb_column_count")
+	let pColumnName = try RequireSym(handle, "duckdb_column_name")
+	let pColumnType = try RequireSym(handle, "duckdb_column_type")
+	let pValueIsNull = try RequireSym(handle, "duckdb_value_is_null")
+	let pValueBoolean = try RequireSym(handle, "duckdb_value_boolean")
+	let pValueInt64 = try RequireSym(handle, "duckdb_value_int64")
+	let pValueDouble = try RequireSym(handle, "duckdb_value_double")
+	let pValueVarchar = try RequireSym(handle, "duckdb_value_varchar")
+	let pFree = try RequireSym(handle, "duckdb_free")
+	let pRowsChanged = try RequireSym(handle, "duckdb_rows_changed")
+	let pPrepare = try RequireSym(handle, "duckdb_prepare")
+	let pDestroyPrepare = try RequireSym(handle, "duckdb_destroy_prepare")
+	let pPrepareError = try RequireSym(handle, "duckdb_prepare_error")
+	let pNparams = try RequireSym(handle, "duckdb_nparams")
+	let pBindNull = try RequireSym(handle, "duckdb_bind_null")
+	let pBindBoolean = try RequireSym(handle, "duckdb_bind_boolean")
+	let pBindInt64 = try RequireSym(handle, "duckdb_bind_int64")
+	let pBindDouble = try RequireSym(handle, "duckdb_bind_double")
+	let pBindVarchar = try RequireSym(handle, "duckdb_bind_varchar")
+	let pBindBlob = try RequireSym(handle, "duckdb_bind_blob")
+	let pExecutePrepared = try RequireSym(handle, "duckdb_execute_prepared")
+	let pAppenderCreate = try RequireSym(handle, "duckdb_appender_create")
+	let pAppenderDestroy = try RequireSym(handle, "duckdb_appender_destroy")
+	let pAppenderBeginRow = try RequireSym(handle, "duckdb_appender_begin_row")
+	let pAppenderEndRow = try RequireSym(handle, "duckdb_appender_end_row")
+	let pAppenderAppendNull = try RequireSym(handle, "duckdb_appender_append_null")
+	let pAppenderAppendBool = try RequireSym(handle, "duckdb_appender_append_bool")
+	let pAppenderAppendInt64 = try RequireSym(handle, "duckdb_appender_append_int64")
+	let pAppenderAppendDouble = try RequireSym(handle, "duckdb_appender_append_double")
+	let pAppenderAppendVarchar = try RequireSym(handle, "duckdb_appender_append_varchar")
+	let pAppenderFlush = try RequireSym(handle, "duckdb_appender_flush")
+	let pAppenderClose = try RequireSym(handle, "duckdb_appender_close")
+
+	.Ok(box DuckDbApi{
+		path: path
+		libraryVersion: pVersion as ffi.CFunc[() -> ?*U8]
+		open: pOpen as ffi.CFunc[(?*U8, *?*ffi.CVoid) -> I32]
+		close: pClose as ffi.CFunc[(*?*ffi.CVoid) -> Unit]
+		connect: pConnect as ffi.CFunc[(*ffi.CVoid, *?*ffi.CVoid) -> I32]
+		disconnect: pDisconnect as ffi.CFunc[(*?*ffi.CVoid) -> Unit]
+		query: pQuery as ffi.CFunc[(*ffi.CVoid, *U8, *ffi.CVoid) -> I32]
+		resultError: pResultError as ffi.CFunc[(*ffi.CVoid) -> ?*U8]
+		destroyResult: pDestroyResult as ffi.CFunc[(*ffi.CVoid) -> Unit]
+		rowCount: pRowCount as ffi.CFunc[(*ffi.CVoid) -> I64]
+		columnCount: pColumnCount as ffi.CFunc[(*ffi.CVoid) -> I64]
+		columnName: pColumnName as ffi.CFunc[(*ffi.CVoid, I64) -> ?*U8]
+		columnType: pColumnType as ffi.CFunc[(*ffi.CVoid, I64) -> I32]
+		valueIsNull: pValueIsNull as ffi.CFunc[(*ffi.CVoid, I64, I64) -> Bool]
+		valueBoolean: pValueBoolean as ffi.CFunc[(*ffi.CVoid, I64, I64) -> Bool]
+		valueInt64: pValueInt64 as ffi.CFunc[(*ffi.CVoid, I64, I64) -> I64]
+		valueDouble: pValueDouble as ffi.CFunc[(*ffi.CVoid, I64, I64) -> F64]
+		valueVarchar: pValueVarchar as ffi.CFunc[(*ffi.CVoid, I64, I64) -> ?*U8]
+		free: pFree as ffi.CFunc[(*ffi.CVoid) -> Unit]
+		rowsChanged: pRowsChanged as ffi.CFunc[(*ffi.CVoid) -> I64]
+		prepare: pPrepare as ffi.CFunc[(*ffi.CVoid, *U8, *?*ffi.CVoid) -> I32]
+		destroyPrepare: pDestroyPrepare as ffi.CFunc[(*?*ffi.CVoid) -> Unit]
+		prepareError: pPrepareError as ffi.CFunc[(*ffi.CVoid) -> ?*U8]
+		nparams: pNparams as ffi.CFunc[(*ffi.CVoid) -> I64]
+		bindNull: pBindNull as ffi.CFunc[(*ffi.CVoid, I64) -> I32]
+		bindBoolean: pBindBoolean as ffi.CFunc[(*ffi.CVoid, I64, Bool) -> I32]
+		bindInt64: pBindInt64 as ffi.CFunc[(*ffi.CVoid, I64, I64) -> I32]
+		bindDouble: pBindDouble as ffi.CFunc[(*ffi.CVoid, I64, F64) -> I32]
+		bindVarchar: pBindVarchar as ffi.CFunc[(*ffi.CVoid, I64, *U8) -> I32]
+		bindBlob: pBindBlob as ffi.CFunc[(*ffi.CVoid, I64, ?*ffi.CVoid, I64) -> I32]
+		executePrepared: pExecutePrepared as ffi.CFunc[(*ffi.CVoid, *ffi.CVoid) -> I32]
+		appenderCreate: pAppenderCreate as ffi.CFunc[(*ffi.CVoid, ?*U8, *U8, *?*ffi.CVoid) -> I32]
+		appenderDestroy: pAppenderDestroy as ffi.CFunc[(*?*ffi.CVoid) -> I32]
+		appenderBeginRow: pAppenderBeginRow as ffi.CFunc[(*ffi.CVoid) -> I32]
+		appenderEndRow: pAppenderEndRow as ffi.CFunc[(*ffi.CVoid) -> I32]
+		appenderAppendNull: pAppenderAppendNull as ffi.CFunc[(*ffi.CVoid) -> I32]
+		appenderAppendBool: pAppenderAppendBool as ffi.CFunc[(*ffi.CVoid, Bool) -> I32]
+		appenderAppendInt64: pAppenderAppendInt64 as ffi.CFunc[(*ffi.CVoid, I64) -> I32]
+		appenderAppendDouble: pAppenderAppendDouble as ffi.CFunc[(*ffi.CVoid, F64) -> I32]
+		appenderAppendVarchar: pAppenderAppendVarchar as ffi.CFunc[(*ffi.CVoid, *U8) -> I32]
+		appenderFlush: pAppenderFlush as ffi.CFunc[(*ffi.CVoid) -> I32]
+		appenderClose: pAppenderClose as ffi.CFunc[(*ffi.CVoid) -> I32]
+	})
+}
+
+// SAFETY: Initialized once and never reassigned; internal mutations are synchronized by dynload.SafeRegistry.
+unsafe var gDuckDbRegistry: dynload.SafeRegistry[^DuckDbApi] = dynload.SafeRegistry[^DuckDbApi].New()
+
+fun DuckDbRegistry() -> dynload.SafeRegistry[^DuckDbApi] {
+	// SAFETY: Returns global immutable SafeRegistry handle.
+	unsafe gDuckDbRegistry
+}
+
+/// Loads the DuckDB shared library (cached default when `overridePath` is empty).
+pub fun LoadApi(overridePath: String) -> ^DuckDbApi ! DuckDbError {
+	let reg = DuckDbRegistry()
+	if overridePath == "" {
+		if let .Some(cached) = reg.Current() {
+			return .Ok(cached)
+		}
+		return match reg.LoadCandidates(CandidateLibraryPaths(""), LoadApiFromHandle) {
+			.Ok(api) => .Ok(api)
+			.Err(err) => .Err(MapDynError(err))
+		}
+	}
+	let handle = match dynload.Open(overridePath) {
+		.Ok(h) => h
+		.Err(err) => return .Err(MapDynError(err))
+	}
+	match LoadApiFromHandle(handle, overridePath) {
+		.Ok(api) => .Ok(api)
+		.Err(err) => {
+			dynload.Close(handle)
+			.Err(MapDynError(err))
+		}
+	}
+}
+
+/// Explicitly loads DuckDB from `path` and sets it as the default backend.
+pub fun LoadLibraryFrom(path: String) -> Unit ! DuckDbError {
+	let reg = DuckDbRegistry()
+	let res = if path == "" {
+		reg.LoadCandidates(CandidateLibraryPaths(""), LoadApiFromHandle)
+	} else {
+		reg.LoadFrom(path, LoadApiFromHandle)
+	}
+	match res {
+		.Ok(_) => .Ok(.())
+		.Err(err) => .Err(MapDynError(err))
+	}
+}
+
+/// Returns `true` if a usable `libduckdb` shared library can be loaded on this host.
+pub fun IsAvailable() -> Bool {
+	match LoadApi("") {
+		.Ok(_) => true
+		.Err(_) => false
+	}
+}
+
+/// Returns the loaded library path, or `""` when not loaded yet.
+pub fun LoadedLibraryPath() -> String {
+	DuckDbRegistry().CurrentPath()
+}
+
+/// Returns the runtime DuckDB library version string (e.g. `"v1.1.3"`).
+pub fun LibraryVersion() -> String ! DuckDbError {
+	let api = try LoadApi("")
+	let f = api.libraryVersion
+	// SAFETY: Resolved from loaded DuckDB shared library matching `const char* duckdb_library_version(void)`.
+	let p = unsafe f.Call()
+	match p {
+		// SAFETY: Non-null static NUL-terminated string owned by DuckDB.
+		.Some(ptr) => .Ok(unsafe sffi.StringFromC(ptr))
+		.None => .Ok("")
+	}
+}

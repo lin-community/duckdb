@@ -1,0 +1,206 @@
+@file:When(BuildTarget.IS_TEST)
+
+import db
+import std.testing
+
+@Test
+fun TestCandidateResolutionAndOverride(t: ^testing.Test) {
+	let macPaths = ResolveLibraryCandidates("", "", "macos")
+	t.Assert(macPaths.Len() >= 2, "expected macOS DuckDB candidate paths")
+	t.Equal(macPaths[0], "libduckdb.dylib")
+
+	let linuxPaths = ResolveLibraryCandidates("", "", "linux")
+	t.Equal(linuxPaths[0], "libduckdb.so")
+
+	let winPaths = ResolveLibraryCandidates("", "", "windows")
+	t.Equal(winPaths[0], "duckdb.dll")
+
+	let withEnv = ResolveLibraryCandidates("", "/custom/env/libduckdb.so", "linux")
+	t.Equal(withEnv[0], "/custom/env/libduckdb.so")
+	t.Equal(withEnv[1], "libduckdb.so")
+
+	let strictOverride = CandidateLibraryPaths("/explicit/libduckdb.dylib")
+	t.Equal(strictOverride.Len(), 1)
+	t.Equal(strictOverride[0], "/explicit/libduckdb.dylib")
+}
+
+@Test
+fun TestValidationLimitsAndErrorMapping(t: ^testing.Test) {
+	let limits = DuckDbLimits.Default()
+	match limits.Validate() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match (DuckDbLimits{ maxRows: 0 }).Validate() {
+		.Ok(_) => t.Fail("expected invalid limits error")
+		.Err(e) => t.Equal(e.kind, DuckDbErrorKind.InvalidConfig)
+	}
+
+	match ValidateDbPath(":memory:") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match ValidateDbPath("") {
+		.Ok(_) => t.Fail("expected empty path error")
+		.Err(e) => t.Equal(e.kind, DuckDbErrorKind.InvalidPath)
+	}
+	match ValidateDbPath("bad\0path.duckdb") {
+		.Ok(_) => t.Fail("expected NUL path error")
+		.Err(e) => t.Equal(e.kind, DuckDbErrorKind.InvalidPath)
+	}
+
+	match ValidateSql("SELECT 1", limits) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match ValidateSql("", limits) {
+		.Ok(_) => t.Fail("expected empty SQL error")
+		.Err(e) => t.Equal(e.kind, DuckDbErrorKind.Sql)
+	}
+	match ValidateSql("SELECT 1\0; DROP TABLE users", limits) {
+		.Ok(_) => t.Fail("expected NUL SQL rejection")
+		.Err(e) => t.Equal(e.kind, DuckDbErrorKind.Sql)
+	}
+	match ValidateSql("SELECT 123456", DuckDbLimits{ maxSqlBytes: 4 }) {
+		.Ok(_) => t.Fail("expected SQL limit error")
+		.Err(e) => t.Equal(e.kind, DuckDbErrorKind.LimitExceeded)
+	}
+
+	match ValidateBindIndex(1, 3) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match ValidateBindIndex(0, 3) {
+		.Ok(_) => t.Fail("expected bind index 0 error")
+		.Err(e) => t.Equal(e.kind, DuckDbErrorKind.OutOfRange)
+	}
+	match ValidateBindIndex(4, 3) {
+		.Ok(_) => t.Fail("expected bind index 4 error")
+		.Err(e) => t.Equal(e.kind, DuckDbErrorKind.OutOfRange)
+	}
+
+	match ValidateIdentifier("events_2026") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	let badIds = ["", "1bad", "users; DROP TABLE x", "a\"b", "a-b"]
+	var i: I64 = 0
+	for i < badIds.Len() {
+		match ValidateIdentifier(badIds[i]) {
+			.Ok(_) => t.Fail("expected invalid identifier: " + badIds[i])
+			.Err(e) => t.Equal(e.kind, DuckDbErrorKind.InvalidConfig)
+		}
+		i += 1
+	}
+
+	// Value conversion and type names.
+	t.Equal(DuckDbTypeName(DUCKDB_TYPE_BIGINT), "BIGINT")
+	t.Equal(DuckDbTypeName(DUCKDB_TYPE_VARCHAR), "VARCHAR")
+	t.Equal(DuckDbTypeName(999i32), "INVALID")
+	let orig = DuckDbValue.Int(42)
+	let round = DuckDbValue.FromDbValue(orig.ToDbValue())
+	match round {
+		.Int(v) => t.Equal(v, 42)
+		_ => t.Fail("expected Int(42) roundtrip")
+	}
+
+	// Error mapping to db.DbError.
+	t.Equal(DuckDbError.New(.LibraryNotFound, "missing").ToDbError().kind, db.DbErrorKind.Connect)
+	t.Equal(DuckDbError.New(.Closed, "closed").ToDbError().kind, db.DbErrorKind.ConnClosed)
+	t.Equal(DuckDbError.New(.LimitExceeded, "big").ToDbError().kind, db.DbErrorKind.LimitExceeded)
+}
+
+fun CandidateRaceWorker(done: Channel[Bool]) {
+	var i: I64 = 0
+	for i < 50 {
+		let p = CandidateLibraryPaths("")
+		if p.Len() == 0 {
+			panic "expected non-empty candidate paths"
+		}
+		_ = LoadedLibraryPath()
+		i += 1
+	}
+	_ = done.TrySend(true)
+}
+
+@Test
+fun TestConcurrentCandidateLookupAndOptionalLiveRoundTrip(t: ^testing.Test) {
+	let done = Channel[Bool].New(4)
+	_ = spawn CandidateRaceWorker(done)
+	_ = spawn CandidateRaceWorker(done)
+	_ = spawn CandidateRaceWorker(done)
+	_ = <-done
+	_ = <-done
+	_ = <-done
+
+	// Live round-trip runs automatically if libduckdb is installed on this host.
+	if !IsAvailable() {
+		return
+	}
+	let d = match Database.OpenMemory() {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		d.Close()
+	}
+	let conn = match d.Connect() {
+		.Ok(c) => c
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		conn.Close()
+	}
+	_ = match conn.Exec("CREATE TABLE items (id BIGINT, name VARCHAR)") {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let stmt = match conn.Prepare("INSERT INTO items VALUES (?, ?)") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		stmt.Close()
+	}
+	match stmt.BindValue(1, DuckDbValue.Int(10)) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match stmt.BindValue(2, DuckDbValue.Text("lin")) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match stmt.Execute() {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let res = match conn.Query("SELECT id, name FROM items WHERE id = 10") {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(res.rows.Len(), 1)
+}
