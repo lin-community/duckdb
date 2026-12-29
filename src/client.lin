@@ -46,6 +46,9 @@ fun MaterializeResult(api: ^DuckDbApi, resPtr: *ffi.CVoid, limits: DuckDbLimits)
 	// SAFETY: Same valid `duckdb_result`.
 	let changed = unsafe fChanged.Call(resPtr)
 
+	if colCount < 0 || rowCount < 0 {
+		return .Err(DuckDbError.New(.Sql, "DuckDB returned negative row or column count"))
+	}
 	if colCount > limits.maxColumns {
 		return .Err(DuckDbError.New(.LimitExceeded, "result column count exceeds maxColumns"))
 	}
@@ -270,8 +273,9 @@ fun RunQueryLocked(st: ^ConnectionState, sql: String) -> DuckDbResult ! DuckDbEr
 	let fDestroy = st.api.destroyResult
 	var rc: I32 = DUCKDB_ERROR
 	fixed (cSql) {
-		// SAFETY: `cSql` is pinned NUL-terminated UTF-8 and `resBuf` is 64 zeroed stack bytes (>= sizeof(duckdb_result)).
+		// SAFETY: `resBuf` is 64 zeroed stack bytes (>= sizeof(duckdb_result)).
 		let resPtr = unsafe resBuf.AsPtr() as *ffi.CVoid
+		// SAFETY: `connHandle` is valid, `cSql` is pinned NUL-terminated UTF-8, and `resPtr` points to `resBuf`.
 		rc = unsafe fQuery.Call(connHandle, cSql.AsPtr(), resPtr)
 		defer {
 			// SAFETY: Always destroy `duckdb_result` initialized by duckdb_query.
@@ -563,6 +567,18 @@ def PreparedStatement {
 				rc = unsafe f.Call(sh, index, v)
 			}
 			.Text(s) => {
+				if s.Len() > self.state.limits.maxCellBytes {
+					UnlockChan(self.lock)
+					return .Err(DuckDbError.New(.LimitExceeded, "bound text exceeds maxCellBytes"))
+				}
+				var bi: I64 = 0
+				for bi < s.Len() {
+					if s.ByteAt(bi) == 0u8 {
+						UnlockChan(self.lock)
+						return .Err(DuckDbError.New(.Bind, "bound text must not contain interior NUL byte"))
+					}
+					bi += 1
+				}
 				let cStr = MakeCStringBytes(s)
 				let f = api.bindVarchar
 				fixed (cStr) {
@@ -571,6 +587,10 @@ def PreparedStatement {
 				}
 			}
 			.Bytes(bs) => {
+				if bs.Len() > self.state.limits.maxCellBytes {
+					UnlockChan(self.lock)
+					return .Err(DuckDbError.New(.LimitExceeded, "bound blob exceeds maxCellBytes"))
+				}
 				let f = api.bindBlob
 				if bs.Len() == 0 {
 					// SAFETY: Zero-length blob bind.
@@ -609,6 +629,7 @@ def PreparedStatement {
 		let fDestroy = self.state.api.destroyResult
 		// SAFETY: `resBuf` is 64 zeroed stack bytes (>= sizeof(duckdb_result)).
 		let resPtr = unsafe resBuf.AsPtr() as *ffi.CVoid
+		// SAFETY: `sh` is a live prepared statement handle and `resPtr` points to `resBuf`.
 		let rc = unsafe fExec.Call(sh, resPtr)
 		defer {
 			// SAFETY: Always destroy `duckdb_result` initialized by duckdb_execute_prepared.
@@ -737,6 +758,14 @@ def Appender {
 				rc = unsafe f.Call(ah, v)
 			}
 			.Text(s) => {
+				var bi: I64 = 0
+				for bi < s.Len() {
+					if s.ByteAt(bi) == 0u8 {
+						UnlockChan(self.lock)
+						return .Err(DuckDbError.New(.Bind, "appended text must not contain interior NUL byte"))
+					}
+					bi += 1
+				}
 				let cStr = MakeCStringBytes(s)
 				let f = api.appenderAppendVarchar
 				fixed (cStr) {
@@ -795,8 +824,9 @@ def Appender {
 				let fDestroy = self.state.api.appenderDestroy
 				var h = self.state.handle
 				self.state.handle = .None
-				// SAFETY: Flush/close and destroy valid appender handle once under lock via local slot.
+				// SAFETY: Flush/close valid appender handle once under lock.
 				_ = unsafe fClose.Call(ah)
+				// SAFETY: Destroy valid appender handle once under lock via local slot.
 				_ = unsafe fDestroy.Call(&h)
 			}
 		}
