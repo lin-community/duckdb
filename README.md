@@ -1,5 +1,7 @@
 # duckdb
 
+English | [简体中文](README.zh-CN.md)
+
 DuckDB C API FFI bindings for Lin loaded dynamically via `dynload >=0.1.5` (no C linker dependency at build time), with a `db.DbConn` adapter.
 
 > **Note (`(ffi)` package)**: Requires `libduckdb` installed on the host machine (or `LIN_DUCKDB_LIB=/path/to/libduckdb.dylib|.so|.dll`). Unit tests and benchmarks run completely headless when `libduckdb` is absent.

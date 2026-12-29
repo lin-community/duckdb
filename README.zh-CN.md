@@ -1,5 +1,7 @@
 # duckdb
 
+[English](README.md) | 简体中文
+
 基于 `dynload >=0.1.5` 动态加载的 Lin 语言 DuckDB C API 绑定库（编译期无 C 链接依赖），并提供 `db.DbConn` 统一适配。
 
 > **说明（`(ffi)` 包）**：运行时需本机安装 `libduckdb`（或设置环境变量 `LIN_DUCKDB_LIB` 指向动态库路径）。未安装 `libduckdb` 时，无头单测与基准仍 100% 正常运行通过。
