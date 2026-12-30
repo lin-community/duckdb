@@ -1,0 +1,435 @@
+//! DuckDB `PreparedStatement`, `Appender`, and `db.DbConn` adapter.
+
+import core.ffi
+import db
+
+struct PreparedState {
+	api: ^DuckDbApi
+	handle: ?*ffi.CVoid
+	paramCount: I64
+	closed: Bool
+	limits: DuckDbLimits
+}
+
+/// Thread-safe DuckDB prepared statement with 1-based typed parameter binding.
+pub struct PreparedStatement {
+	state: ^PreparedState
+	lock: DbLock
+}
+
+def PreparedStatement {
+	pub fun ParamCount(self) -> I64 {
+		LockChan(self.lock)
+		let n = self.state.paramCount
+		UnlockChan(self.lock)
+		n
+	}
+
+	/// Binds a typed `DuckDbValue` at 1-based `index`.
+	pub fun BindValue(self, index: I64, value: DuckDbValue) -> Unit ! DuckDbError {
+		LockChan(self.lock)
+		if self.state.closed || self.state.handle == .None {
+			UnlockChan(self.lock)
+			return .Err(DuckDbError.New(.Closed, "prepared statement is closed"))
+		}
+		match ValidateBindIndex(index, self.state.paramCount) {
+			.Ok(_) => {}
+			.Err(e) => {
+				UnlockChan(self.lock)
+				return .Err(e)
+			}
+		}
+		let sh = match self.state.handle {
+			.Some(s) => s
+			.None => {
+				UnlockChan(self.lock)
+				return .Err(DuckDbError.New(.Closed, "prepared statement is closed"))
+			}
+		}
+		let api = self.state.api
+		var rc: I32 = DUCKDB_ERROR
+		match value {
+			.Null => {
+				let f = api.bindNull
+				// SAFETY: Valid statement handle and validated 1-based `index`.
+				rc = unsafe f.Call(sh, index)
+			}
+			.Bool(b) => {
+				let f = api.bindBoolean
+				// SAFETY: Valid statement handle and validated 1-based `index`.
+				rc = unsafe f.Call(sh, index, b)
+			}
+			.Int(v) => {
+				let f = api.bindInt64
+				// SAFETY: Valid statement handle and validated 1-based `index`.
+				rc = unsafe f.Call(sh, index, v)
+			}
+			.Float(v) => {
+				let f = api.bindDouble
+				// SAFETY: Valid statement handle and validated 1-based `index`.
+				rc = unsafe f.Call(sh, index, v)
+			}
+			.Text(s) => {
+				if s.Len() > self.state.limits.maxCellBytes {
+					UnlockChan(self.lock)
+					return .Err(DuckDbError.New(.LimitExceeded, "bound text exceeds maxCellBytes"))
+				}
+				var bi: I64 = 0
+				for bi < s.Len() {
+					if s.ByteAt(bi) == 0u8 {
+						UnlockChan(self.lock)
+						return .Err(DuckDbError.New(.Bind, "bound text must not contain interior NUL byte"))
+					}
+					bi += 1
+				}
+				let cStr = MakeCStringBytes(s)
+				let f = api.bindVarchar
+				fixed (cStr) {
+					// SAFETY: `cStr` is pinned NUL-terminated UTF-8; DuckDB copies the buffer internally.
+					rc = unsafe f.Call(sh, index, cStr.AsPtr())
+				}
+			}
+			.Bytes(bs) => {
+				if bs.Len() > self.state.limits.maxCellBytes {
+					UnlockChan(self.lock)
+					return .Err(DuckDbError.New(.LimitExceeded, "bound blob exceeds maxCellBytes"))
+				}
+				let f = api.bindBlob
+				if bs.Len() == 0 {
+					// SAFETY: Zero-length blob bind.
+					rc = unsafe f.Call(sh, index, .None, 0)
+				} else {
+					fixed (bs) {
+						// SAFETY: `bs` is pinned with length `bs.Len()`; DuckDB copies the buffer internally.
+						rc = unsafe f.Call(sh, index, .Some(bs.AsPtr() as *ffi.CVoid), bs.Len())
+					}
+				}
+			}
+		}
+		UnlockChan(self.lock)
+		if rc != DUCKDB_SUCCESS {
+			return .Err(DuckDbError.New(.Bind, "duckdb bind failed at index " + index.ToString()))
+		}
+		.Ok(.())
+	}
+
+	/// Executes the prepared statement and materializes its result.
+	pub fun Execute(self) -> DuckDbResult ! DuckDbError {
+		LockChan(self.lock)
+		if self.state.closed || self.state.handle == .None {
+			UnlockChan(self.lock)
+			return .Err(DuckDbError.New(.Closed, "prepared statement is closed"))
+		}
+		let sh = match self.state.handle {
+			.Some(s) => s
+			.None => {
+				UnlockChan(self.lock)
+				return .Err(DuckDbError.New(.Closed, "prepared statement is closed"))
+			}
+		}
+		let resBuf: Array[U8, 64] = Array.Zero()
+		let fExec = self.state.api.executePrepared
+		let fDestroy = self.state.api.destroyResult
+		// SAFETY: `resBuf` is 64 zeroed stack bytes (>= sizeof(duckdb_result)).
+		let resPtr = unsafe resBuf.AsPtr() as *ffi.CVoid
+		// SAFETY: `sh` is a live prepared statement handle and `resPtr` points to `resBuf`.
+		let rc = unsafe fExec.Call(sh, resPtr)
+		defer {
+			// SAFETY: Always destroy `duckdb_result` initialized by duckdb_execute_prepared.
+			unsafe fDestroy.Call(resPtr)
+		}
+		if rc != DUCKDB_SUCCESS {
+			let msg = ReadResultError(self.state.api, resPtr)
+			UnlockChan(self.lock)
+			return .Err(DuckDbError.New(.Sql, msg))
+		}
+		let out = MaterializeResult(self.state.api, resPtr, self.state.limits)
+		UnlockChan(self.lock)
+		out
+	}
+
+	/// Idempotently destroys the prepared statement handle.
+	pub fun Close(self) {
+		LockChan(self.lock)
+		if !self.state.closed {
+			self.state.closed = true
+			if self.state.handle != .None {
+				let fDestroy = self.state.api.destroyPrepare
+				var h = self.state.handle
+				self.state.handle = .None
+				// SAFETY: Destroy valid prepared statement handle once under lock via local slot.
+				unsafe fDestroy.Call(&h)
+			}
+		}
+		UnlockChan(self.lock)
+	}
+}
+
+struct AppenderState {
+	api: ^DuckDbApi
+	handle: ?*ffi.CVoid
+	closed: Bool
+}
+
+/// High-throughput DuckDB bulk `Appender`.
+pub struct Appender {
+	state: ^AppenderState
+	lock: DbLock
+}
+
+def Appender {
+	pub fun BeginRow(self) -> Unit ! DuckDbError {
+		LockChan(self.lock)
+		if self.state.closed || self.state.handle == .None {
+			UnlockChan(self.lock)
+			return .Err(DuckDbError.New(.Closed, "appender is closed"))
+		}
+		let ah = match self.state.handle {
+			.Some(h) => h
+			.None => {
+				UnlockChan(self.lock)
+				return .Err(DuckDbError.New(.Closed, "appender is closed"))
+			}
+		}
+		let f = self.state.api.appenderBeginRow
+		// SAFETY: Live appender handle under lock.
+		let rc = unsafe f.Call(ah)
+		UnlockChan(self.lock)
+		if rc != DUCKDB_SUCCESS {
+			return .Err(DuckDbError.New(.Sql, "duckdb_appender_begin_row failed"))
+		}
+		.Ok(.())
+	}
+
+	pub fun EndRow(self) -> Unit ! DuckDbError {
+		LockChan(self.lock)
+		if self.state.closed || self.state.handle == .None {
+			UnlockChan(self.lock)
+			return .Err(DuckDbError.New(.Closed, "appender is closed"))
+		}
+		let ah = match self.state.handle {
+			.Some(h) => h
+			.None => {
+				UnlockChan(self.lock)
+				return .Err(DuckDbError.New(.Closed, "appender is closed"))
+			}
+		}
+		let f = self.state.api.appenderEndRow
+		// SAFETY: Live appender handle under lock.
+		let rc = unsafe f.Call(ah)
+		UnlockChan(self.lock)
+		if rc != DUCKDB_SUCCESS {
+			return .Err(DuckDbError.New(.Sql, "duckdb_appender_end_row failed"))
+		}
+		.Ok(.())
+	}
+
+	pub fun AppendValue(self, value: DuckDbValue) -> Unit ! DuckDbError {
+		LockChan(self.lock)
+		if self.state.closed || self.state.handle == .None {
+			UnlockChan(self.lock)
+			return .Err(DuckDbError.New(.Closed, "appender is closed"))
+		}
+		let ah = match self.state.handle {
+			.Some(h) => h
+			.None => {
+				UnlockChan(self.lock)
+				return .Err(DuckDbError.New(.Closed, "appender is closed"))
+			}
+		}
+		let api = self.state.api
+		var rc: I32 = DUCKDB_ERROR
+		match value {
+			.Null => {
+				let f = api.appenderAppendNull
+				// SAFETY: Live appender handle under lock.
+				rc = unsafe f.Call(ah)
+			}
+			.Bool(b) => {
+				let f = api.appenderAppendBool
+				// SAFETY: Live appender handle under lock.
+				rc = unsafe f.Call(ah, b)
+			}
+			.Int(v) => {
+				let f = api.appenderAppendInt64
+				// SAFETY: Live appender handle under lock.
+				rc = unsafe f.Call(ah, v)
+			}
+			.Float(v) => {
+				let f = api.appenderAppendDouble
+				// SAFETY: Live appender handle under lock.
+				rc = unsafe f.Call(ah, v)
+			}
+			.Text(s) => {
+				var bi: I64 = 0
+				for bi < s.Len() {
+					if s.ByteAt(bi) == 0u8 {
+						UnlockChan(self.lock)
+						return .Err(DuckDbError.New(.Bind, "appended text must not contain interior NUL byte"))
+					}
+					bi += 1
+				}
+				let cStr = MakeCStringBytes(s)
+				let f = api.appenderAppendVarchar
+				fixed (cStr) {
+					// SAFETY: `cStr` is pinned NUL-terminated UTF-8.
+					rc = unsafe f.Call(ah, cStr.AsPtr())
+				}
+			}
+			.Bytes(_) => {
+				UnlockChan(self.lock)
+				return .Err(DuckDbError.New(.TypeMismatch, "appender blob append not supported in 0.1.0; use PreparedStatement"))
+			}
+		}
+		UnlockChan(self.lock)
+		if rc != DUCKDB_SUCCESS {
+			return .Err(DuckDbError.New(.Sql, "duckdb appender value append failed"))
+		}
+		.Ok(.())
+	}
+
+	pub fun Flush(self) -> Unit ! DuckDbError {
+		LockChan(self.lock)
+		if self.state.closed || self.state.handle == .None {
+			UnlockChan(self.lock)
+			return .Err(DuckDbError.New(.Closed, "appender is closed"))
+		}
+		let ah = match self.state.handle {
+			.Some(h) => h
+			.None => {
+				UnlockChan(self.lock)
+				return .Err(DuckDbError.New(.Closed, "appender is closed"))
+			}
+		}
+		let f = self.state.api.appenderFlush
+		// SAFETY: Live appender handle under lock.
+		let rc = unsafe f.Call(ah)
+		UnlockChan(self.lock)
+		if rc != DUCKDB_SUCCESS {
+			return .Err(DuckDbError.New(.Sql, "duckdb_appender_flush failed"))
+		}
+		.Ok(.())
+	}
+
+	pub fun Close(self) {
+		LockChan(self.lock)
+		if !self.state.closed {
+			self.state.closed = true
+			if self.state.handle != .None {
+				let ah = match self.state.handle {
+					.Some(h) => h
+					.None => {
+						UnlockChan(self.lock)
+						return
+					}
+				}
+				let fClose = self.state.api.appenderClose
+				let fDestroy = self.state.api.appenderDestroy
+				var h = self.state.handle
+				self.state.handle = .None
+				// SAFETY: Flush/close valid appender handle once under lock.
+				_ = unsafe fClose.Call(ah)
+				// SAFETY: Destroy valid appender handle once under lock via local slot.
+				_ = unsafe fDestroy.Call(&h)
+			}
+		}
+		UnlockChan(self.lock)
+	}
+}
+
+/// Adapter implementing `db.DbConn` over a DuckDB `Connection`.
+pub struct DuckDbConn {
+	conn: Connection
+}
+
+def DuckDbConn {
+	pub fun New(conn: Connection) -> DuckDbConn {
+		DuckDbConn{ conn: conn }
+	}
+}
+
+fun ExecuteWithParams(conn: Connection, sql: String, params: List[db.DbValue]) -> DuckDbResult ! db.DbError {
+	if params.Len() == 0 {
+		return match conn.Query(sql) {
+			.Ok(r) => .Ok(r)
+			.Err(e) => .Err(e.ToDbError())
+		}
+	}
+	let stmt = match conn.Prepare(sql) {
+		.Ok(s) => s
+		.Err(e) => return .Err(e.ToDbError())
+	}
+	defer {
+		stmt.Close()
+	}
+	var i: I64 = 0
+	for i < params.Len() {
+		match stmt.BindValue(i + 1, DuckDbValue.FromDbValue(params[i])) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(e.ToDbError())
+		}
+		i += 1
+	}
+	match stmt.Execute() {
+		.Ok(r) => .Ok(r)
+		.Err(e) => .Err(e.ToDbError())
+	}
+}
+
+def DuckDbConn: db.DbConn {
+	pub fun QueryParams(self, sql: String, params: List[db.DbValue]) -> db.QueryResult ! db.DbError {
+		let res = try ExecuteWithParams(self.conn, sql, params)
+		let cols = List[db.ColumnMeta].WithCapacity(res.columns.Len())
+		var c: I64 = 0
+		for c < res.columns.Len() {
+			cols.Push(db.ColumnMeta{
+				name: res.columns[c].name
+				typeName: DuckDbTypeName(res.columns[c].typeCode)
+			})
+			c += 1
+		}
+		let rows = List[db.Row].WithCapacity(res.rows.Len())
+		var r: I64 = 0
+		for r < res.rows.Len() {
+			let dvals = List[db.DbValue].WithCapacity(res.rows[r].values.Len())
+			var k: I64 = 0
+			for k < res.rows[r].values.Len() {
+				dvals.Push(res.rows[r].values[k].ToDbValue())
+				k += 1
+			}
+			rows.Push(db.Row{ values: dvals; columns: cols })
+			r += 1
+		}
+		.Ok(db.QueryResult{ columns: cols; rows: rows })
+	}
+
+	pub fun ExecParams(self, sql: String, params: List[db.DbValue]) -> db.ExecResult ! db.DbError {
+		let res = try ExecuteWithParams(self.conn, sql, params)
+		.Ok(db.ExecResult{ rowsAffected: res.rowsChanged; lastInsertId: 0 })
+	}
+
+	pub fun Begin(self) -> Unit ! db.DbError {
+		match self.conn.Begin() {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(e.ToDbError())
+		}
+	}
+
+	pub fun Commit(self) -> Unit ! db.DbError {
+		match self.conn.Commit() {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(e.ToDbError())
+		}
+	}
+
+	pub fun Rollback(self) -> Unit ! db.DbError {
+		match self.conn.Rollback() {
+			.Ok(_) => .Ok(.())
+			.Err(e) => .Err(e.ToDbError())
+		}
+	}
+
+	pub fun Close(self) {
+		self.conn.Close()
+	}
+}

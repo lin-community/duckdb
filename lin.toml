@@ -8,5 +8,5 @@ description_zh = "基于 dynload 动态加载的 Lin 语言 DuckDB C API 绑定�
 license = "Apache-2.0"
 
 [dependencies]
-"lin-community/dynload" = ">=0.1.5"
+"lin-community/dynload" = ">=0.1.7"
 "lin-community/db" = ">=0.2.0"
