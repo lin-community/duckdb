@@ -5,9 +5,9 @@ version = 1
 name = "db"
 git = "https://github.com/lin-community/db.git"
 requested = "version:>=0.2.0"
-rev = "ed8d39502dab5e851bc6398c6efe2635e3fe4a03"
+rev = "b5d73a60bef090400a311e94a237b41ceb6b0dcd"
 pkg = "lin-community/db"
-version = "0.2.1"
+version = "0.2.2"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["sql_builder"]
 
@@ -23,8 +23,8 @@ registry = "https://linlang-dev.github.io/packages"
 [[package]]
 name = "sql_builder"
 git = "https://github.com/lin-community/sql-builder.git"
-requested = "version:>=0.1.0"
-rev = "e2ed2bb1dc6639c51f5d4e3e55929e2b9736aaf9"
+requested = "version:>=0.1.4"
+rev = "428b5d1b56738d4eec4b1f5fc7ee4e36122f490d"
 pkg = "lin-community/sql-builder"
-version = "0.1.3"
+version = "0.1.4"
 registry = "https://linlang-dev.github.io/packages"
