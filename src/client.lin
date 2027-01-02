@@ -123,14 +123,14 @@ fun MaterializeResult(api: ^DuckDbApi, resPtr: *ffi.CVoid, limits: DuckDbLimits)
 
 @When(BuildTarget.HAS_THREADS)
 struct DbLock {
-	ch: Channel[Bool]
+	ch: Channel[Unit]
 }
 
 @When(BuildTarget.HAS_THREADS)
 def DbLock {
 	fun New() -> DbLock {
-		let ch = Channel[Bool].New(1)
-		_ = ch.TrySend(true)
+		let ch = Channel[Unit].New(1)
+		_ = ch.TrySend(.())
 		DbLock{ ch: ch }
 	}
 
@@ -139,7 +139,7 @@ def DbLock {
 	}
 
 	fun Unlock(self) {
-		_ = self.ch.TrySend(true)
+		_ = self.ch.TrySend(.())
 	}
 }
 
