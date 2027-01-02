@@ -5,9 +5,9 @@ version = 1
 name = "db"
 git = "https://github.com/lin-community/db.git"
 requested = "version:>=0.2.0"
-rev = "b5d73a60bef090400a311e94a237b41ceb6b0dcd"
+rev = "2e32a6de5eb6f3aca852e2e670d06bb7f07fb7d6"
 pkg = "lin-community/db"
-version = "0.2.2"
+version = "0.2.3"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["sql_builder"]
 
@@ -15,16 +15,16 @@ deps = ["sql_builder"]
 name = "dynload"
 git = "https://github.com/lin-community/dynload.git"
 requested = "version:>=0.1.7"
-rev = "142fc233eb39801dbd709d422f56099ba6dfaae9"
+rev = "38d4ade6029f75baff2811285e4c8cb8dc0aed2a"
 pkg = "lin-community/dynload"
-version = "0.1.7"
+version = "0.1.8"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "sql_builder"
 git = "https://github.com/lin-community/sql-builder.git"
 requested = "version:>=0.1.4"
-rev = "428b5d1b56738d4eec4b1f5fc7ee4e36122f490d"
+rev = "f5333357fc49b73fe940f19a215ae6def61c65ad"
 pkg = "lin-community/sql-builder"
-version = "0.1.4"
+version = "0.1.5"
 registry = "https://linlang-dev.github.io/packages"
